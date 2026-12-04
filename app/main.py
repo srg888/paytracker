@@ -7,7 +7,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -22,6 +22,7 @@ from app.models.buyer_company import BuyerCompany
 from app.models.currency import Currency
 from app.models.division import Division
 from app.models.document import RequestDocument, RequestDocumentRequirement
+from app.models.report import Report
 from app.models.document_type import DocumentType
 from app.models.enums import AuditActionType, PaymentMethod, PaymentTermsDecision, RequestStatus, RequestType, UserRole
 from app.models.payment_terms_proposal import PaymentTermsProposal
@@ -306,7 +307,13 @@ app.add_middleware(
     max_age=8 * 60 * 60,  # 8 часов — автоматический разлогин по истечении сессии
 )
 app.mount("/static", StaticFiles(directory=os.path.join(APP_DIR, "static")), name="static")
-app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
+# Найдено при разборе безопасности: раньше тут стоял app.mount("/uploads", ...) —
+# голая раздача файлов в обход всей авторизации приложения. Имена файлов на
+# диске — случайный UUID (угадать нельзя), но сама раздача не проверяла вообще
+# ничего: ссылка, однажды кому-то переданная или оставшаяся в истории браузера,
+# работала бы вечно и для кого угодно, без сессии. Заменено авторизованными
+# роутами: GET /documents/{id}/download и GET /reports/{id}/download — оба
+# ниже, оба проверяют те же права, что и сама заявка/отчёт.
 templates = Jinja2Templates(directory=os.path.join(APP_DIR, "templates"))
 
 
@@ -511,8 +518,10 @@ def login_submit(request: Request, db: Session = Depends(get_db), email: str = F
     return RedirectResponse("/requests", status_code=303)
 
 
-@app.get("/logout")
+@app.post("/logout")
 def logout(request: Request, db: Session = Depends(get_db)):
+    """Было GET — состояние (разлогин) не должно меняться GET-запросом:
+    <img src=".../logout"> на чужой странице тихо разлогинивал бы жертву."""
     user_id = request.session.get("user_id")
     user = db.get(User, user_id) if user_id else None
     request.session.clear()
@@ -599,6 +608,23 @@ def require_login(request: Request, db: Session):
     return user
 
 
+def _can_view_request(req: RequestModel, user: User) -> bool:
+    """Найдено при разборе безопасности: страница заявки (и, следом, файлы
+    документов/отчётов по ней) проверяла только require_login — ЧТО пользователь
+    залогинен, но не ЧТО это его заявка. ID — обычный автоинкремент, значит
+    любой Заказчик, подставив в URL соседний номер, видел чужие суммы,
+    реквизиты получателя, комиссии агента и документы — из любого подразделения.
+    Правила переходов статусов (status_machine.py) все эти проверки уже делали
+    правильно — не хватало именно проверки на чтение.
+
+    Руководитель и Исполнители видят все заявки (как и в списке /requests —
+    там для них тоже нет фильтра по requester_id); Заказчику — только те,
+    где он создатель или указанный Заказчик, той же логикой, что и в списке."""
+    if user.role in (UserRole.RUKOVODITEL, UserRole.ISPOLNITEL):
+        return True
+    return req.created_by_id == user.id or req.requester_id == user.id
+
+
 # --- Requests list & creation ---
 
 
@@ -681,8 +707,7 @@ def api_report_request(payload: ReportRequestPayload, request: Request, db: Sess
     except Exception as exc:  # непредвиденная ошибка генерации
         return JSONResponse({"error": f"Не удалось сгенерировать отчёт: {exc}"}, status_code=500)
 
-    filename = Path(report.file_path).name
-    return JSONResponse({"download_url": f"/uploads/reports/{filename}"})
+    return JSONResponse({"download_url": f"/reports/{report.id}/download"})
 
 
 @app.post("/api/reports/list")
@@ -729,8 +754,7 @@ def api_report_list(payload: ReportListPayload, request: Request, db: Session = 
     except Exception as exc:
         return JSONResponse({"error": f"Не удалось сгенерировать отчёт: {exc}"}, status_code=500)
 
-    filename = Path(report.file_path).name
-    return JSONResponse({"download_url": f"/uploads/reports/{filename}"})
+    return JSONResponse({"download_url": f"/reports/{report.id}/download"})
 
 
 def _reference_data(db: Session, include_inactive: bool = False) -> dict:
@@ -1292,8 +1316,51 @@ def request_detail(request: Request, request_id: int, db: Session = Depends(get_
     req = _load_request_for_detail(db, request_id)
     if not req:
         return RedirectResponse("/requests")
+    if not _can_view_request(req, user):
+        flash(request, "У вас нет доступа к этой заявке.", "error")
+        return RedirectResponse("/requests", status_code=303)
     ctx = _build_detail_context(request, db, req, user)
     return render(request, "request_detail.html", db, **ctx)
+
+
+@app.get("/documents/{document_id}/download")
+def download_document(request: Request, document_id: int, db: Session = Depends(get_db)):
+    """Заменяет прежний app.mount("/uploads", ...) — та же проверка прав,
+    что и на самой странице заявки (_can_view_request), вместо голой раздачи
+    файлов в обход авторизации. См. комментарий у StaticFiles-роутов выше."""
+    user = require_login(request, db)
+    if not user:
+        return RedirectResponse("/login")
+    doc = db.get(RequestDocument, document_id)
+    if not doc:
+        return RedirectResponse("/requests")
+    req = db.get(RequestModel, doc.request_id)
+    if not req or not _can_view_request(req, user):
+        flash(request, "У вас нет доступа к этому документу.", "error")
+        return RedirectResponse("/requests", status_code=303)
+    if not os.path.exists(doc.storage_path):
+        flash(request, "Файл не найден на сервере.", "error")
+        return RedirectResponse(f"/requests/{req.id}", status_code=303)
+    return FileResponse(doc.storage_path, filename=doc.file_name)
+
+
+@app.get("/reports/{report_id}/download")
+def download_report(request: Request, report_id: int, db: Session = Depends(get_db)):
+    """Та же замена, что и у документов — отчёты содержат те же суммы/реквизиты
+    в агрегате, зачастую по многим заявкам сразу. Доступ — тот же уровень, что
+    и для генерации отчётов (_require_analytics_access), а не владение одной
+    конкретной заявкой: отчёт по определению не про одну заявку."""
+    user = _require_analytics_access(request, db)
+    if not user:
+        return RedirectResponse("/requests")
+    rep = db.get(Report, report_id)
+    if not rep:
+        return RedirectResponse("/reports")
+    if not os.path.exists(rep.file_path):
+        flash(request, "Файл отчёта не найден на сервере.", "error")
+        return RedirectResponse("/reports", status_code=303)
+    media_type = "text/csv" if rep.file_path.endswith(".csv") else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    return FileResponse(rep.file_path, filename=os.path.basename(rep.file_path), media_type=media_type)
 
 
 @app.get("/requests/{request_id}/history")

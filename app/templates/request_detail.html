@@ -364,7 +364,7 @@
         {% if c.documents %}
         <div style="margin-top:6px;font-size:12px;font-family:'JetBrains Mono',monospace">
             {% for d in c.documents %}
-            <a href="/uploads/{{ d.request_id }}/{{ d.storage_path.split('/')[-1] }}">[ {{ d.file_name }} ]</a>{% if not loop.last %}, {% endif %}
+            <a href="/documents/{{ d.id }}/download">[ {{ d.file_name }} ]</a>{% if not loop.last %}, {% endif %}
             {% endfor %}
         </div>
         {% endif %}
