@@ -26,11 +26,23 @@ from app.models.login_attempt import LoginAttempt
 
 _hasher = PasswordHasher()
 
-# Первые 4 неудачные попытки подряд (с одного IP, на один аккаунт) —
-# без последствий (ошибся раскладкой — попробовал снова), дальше задержка
-# растёт по расписанию.
-LOCKOUT_FREE_ATTEMPTS = 4
-LOCKOUT_SCHEDULE_MINUTES = [1, 5, 30, 60, 240]
+# Защита от перебора — МЯГКАЯ ЗАДЕРЖКА вместо длительной блокировки.
+#
+# Почему не блокировка. Топология этого сервера такова, что реальный IP
+# клиента до приложения не доходит: xray (dokodemo-door) пересылает TCP с
+# 127.0.0.1, nginx видит его как $remote_addr, и в итоге ВСЕ внешние
+# пользователи выглядят для приложения как 127.0.0.1. Любая блокировка
+# «по паре (аккаунт, IP)» в этих условиях вырождается в блокировку по
+# аккаунту — то есть позволяет запереть единственного Руководителя (DoS),
+# а заодно складывает опечатки разных людей в один счётчик.
+#
+# Задержка лишает перебор смысла, но никого не запирает: после каждой
+# неудачной попытки (сверх первых FREE) ответ приходит медленнее. Потолок
+# в MAX_DELAY_SECONDS держит задержку безопасной для пула потоков uvicorn
+# (40 потоков × 2 с — деградация под флудом, но не остановка сервиса).
+FREE_ATTEMPTS = 4
+DELAY_STEPS_SECONDS = [0.5, 1.0, 1.5, 2.0]
+MAX_DELAY_SECONDS = 2.0
 
 
 def hash_password(plain: str) -> str:
@@ -66,25 +78,22 @@ def _consecutive_failures(db: Session, user_id: int, ip: str | None) -> int:
     return q.count()
 
 
-def lockout_status(db: Session, user_id: int, ip: str | None) -> tuple[bool, int]:
-    """(заблокирован?, сколько секунд осталось) для пары (аккаунт, IP).
-    Ничего не хранит отдельно — считается каждый раз по журналу попыток,
-    в духе остального аудита в проекте (append-only, не мутируемый счётчик)."""
-    failures = _consecutive_failures(db, user_id, ip)
-    over = failures - LOCKOUT_FREE_ATTEMPTS
+def delay_seconds(db: Session, user_id: int | None, ip: str | None) -> float:
+    """Сколько секунд «подержать» ответ на попытку входа.
+
+    Считается по журналу (append-only), ничего не мутирует. Для несуществующего
+    email (user_id=None) считаем по IP целиком — чтобы перебор по разным
+    логинам с одного адреса тоже замедлялся.
+    """
+    if user_id is None:
+        failures = (
+            db.query(LoginAttempt)
+            .filter(LoginAttempt.user_id.is_(None), LoginAttempt.ip == ip, LoginAttempt.success.is_(False))
+            .count()
+        )
+    else:
+        failures = _consecutive_failures(db, user_id, ip)
+    over = failures - FREE_ATTEMPTS
     if over <= 0:
-        return False, 0
-    last_failed = (
-        db.query(LoginAttempt.created_at)
-        .filter(LoginAttempt.user_id == user_id, LoginAttempt.ip == ip, LoginAttempt.success.is_(False))
-        .order_by(LoginAttempt.created_at.desc())
-        .first()
-    )
-    if not last_failed:
-        return False, 0
-    idx = min(over - 1, len(LOCKOUT_SCHEDULE_MINUTES) - 1)
-    unlock_at = last_failed[0] + timedelta(minutes=LOCKOUT_SCHEDULE_MINUTES[idx])
-    now = datetime.now(timezone.utc)
-    if now < unlock_at:
-        return True, int((unlock_at - now).total_seconds())
-    return False, 0
+        return 0.0
+    return min(DELAY_STEPS_SECONDS[min(over - 1, len(DELAY_STEPS_SECONDS) - 1)], MAX_DELAY_SECONDS)

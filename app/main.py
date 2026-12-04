@@ -1,4 +1,5 @@
 import os
+import time
 import asyncio
 import uuid
 from contextlib import asynccontextmanager
@@ -483,16 +484,14 @@ def login_submit(request: Request, db: Session = Depends(get_db), email: str = F
     # человек, где по email легко восстановить ФИО.
     generic_error = "Неверный email или пароль."
 
-    # Блокировка — по паре (аккаунт, IP), проверяется до сверки пароля и
-    # до любой записи попытки, чтобы не плодить бессмысленные записи, пока
-    # заблокировано. Если email не существует — блокировать нечего (нет
-    # аккаунта), просто считаем попытку неудачной ниже.
-    if user and user.is_active:
-        locked, remaining = auth.lockout_status(db, user.id, client_ip)
-        if locked:
-            minutes = max(1, remaining // 60)
-            flash(request, f"Слишком много неудачных попыток с этого адреса. Попробуйте снова через {minutes} мин.", "error")
-            return RedirectResponse("/login", status_code=303)
+    # Замедление вместо блокировки. Реальный IP клиента до приложения не
+    # доходит (xray пересылает TCP с 127.0.0.1), поэтому «блокировка по паре
+    # аккаунт+IP» здесь выродилась бы в блокировку аккаунта — то есть позволила
+    # бы запереть единственного Руководителя. Задержка же лишает перебор смысла,
+    # никого не запирая (обоснование — app/services/auth.py).
+    delay = auth.delay_seconds(db, user.id if user else None, client_ip)
+    if delay:
+        time.sleep(delay)
 
     password_ok = bool(user and user.is_active and user.password_hash and auth.verify_password(password, user.password_hash))
 
