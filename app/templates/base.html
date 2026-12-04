@@ -13,7 +13,7 @@
         {% if can_manage_delegations %}<a href="/delegations" class="nav-link">// ДЕЛЕГИРОВАНИЕ</a>{% endif %}
         {% if can_view_analytics %}<a href="/agents" class="nav-link">// АГЕНТЫ</a><a href="/audit" class="nav-link">// АУДИТ</a><a href="/reports" class="nav-link">// ОТЧЁТЫ</a><a href="/settings" class="nav-link">// НАСТРОЙКИ</a>{% endif %}
         {% if current_user %}<a href="/account/change_password" class="nav-link">// ПАРОЛЬ</a>{% endif %}
-        <a href="/logout" class="logout">X ВЫЙТИ</a>
+        <form method="post" action="/logout" style="display:inline"><button type="submit" class="logout" style="background:transparent;font:inherit;cursor:pointer;">X ВЫЙТИ</button></form>
         {% endif %}
     </header>
 
